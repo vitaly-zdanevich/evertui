@@ -562,7 +562,7 @@ fn ram_tmpdir() -> Option<PathBuf> {
     None
 }
 
-fn is_basic_tty_term(term: Option<&str>) -> bool {
+pub(crate) fn is_basic_tty_term(term: Option<&str>) -> bool {
     match term.map(str::trim) {
         None | Some("" | "linux" | "dumb") => true,
         Some(t) => t.starts_with("vt"),

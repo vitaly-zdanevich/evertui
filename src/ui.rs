@@ -3,13 +3,47 @@ use crate::app::{
     PromptKind, RawEnmlModal, SaveIndicator, TagEditorModal, TagModalRow, TextPromptModal,
 };
 use crate::domain::{LeftPanelWidthCols, MAX_LEFT_TITLES};
+use crate::enml::PreparedNoteDocument;
 use crate::search::ParsedSearch;
+use crate::vim_pane::is_basic_tty_term;
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap};
+use std::sync::LazyLock;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Dark green of an added line of a diff, like in the notes of Wikipedia diffs: #004800, darker
+/// than 22, the darkest green of the 256 colors.
+const ADDED_LINE_GREEN: [u8; 3] = [0x00, 0x48, 0x00];
+
+/// Whether evertui runs in the Linux console. It has only 8 colors for backgrounds, and paints
+/// the dark green of added lines black; so evertui sets its green to that dark green on start,
+/// see [`LINUX_CONSOLE_SET_GREEN`], and draws green text light green there.
+pub static LINUX_CONSOLE: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("TERM").is_ok_and(|term| term.trim() == "linux"));
+
+/// Sets green, color 2 of the Linux console, to the dark green of added lines: OSC P.
+pub static LINUX_CONSOLE_SET_GREEN: LazyLock<String> = LazyLock::new(|| {
+    let [r, g, b] = ADDED_LINE_GREEN;
+    format!("\x1b]P2{r:02x}{g:02x}{b:02x}")
+});
+
+/// Gives the Linux console its own colors back - those of `setvtrgb`, if it was run: OSC R.
+pub const LINUX_CONSOLE_RESET_PALETTE: &str = "\x1b]R";
+
+/// Background of an added line of a diff. In a terminal of 16 colors it is green: the dark green
+/// in the Linux console, and the green of the terminal in others.
+static ADDED_LINE_BG: LazyLock<Color> = LazyLock::new(|| {
+    if is_basic_tty_term(std::env::var("TERM").ok().as_deref()) {
+        Color::Green
+    } else {
+        let [r, g, b] = ADDED_LINE_GREEN;
+        Color::Rgb(r, g, b)
+    }
+});
 
 /// `+`, `-`, and `|` only. Unicode box drawing fails the Linux TTY ASCII check.
 const ASCII_BORDER: ratatui::symbols::border::Set<'static> = ratatui::symbols::border::Set {
@@ -49,9 +83,25 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_footer_bar(frame, app, root_chunks[2]);
 
     render_modal(frame, app, area, &mut geom);
+    if *LINUX_CONSOLE {
+        fit_greens_to_linux_console(frame.buffer_mut());
+    }
 
     app.geometry = geom;
     app.sync_vim_size();
+}
+
+/// In the Linux console, green is the dark green of added lines, see [`LINUX_CONSOLE`]: draws
+/// green text light green - of its own color, 10 - and black text on green white, so that both
+/// stay readable. Also in Vim.
+fn fit_greens_to_linux_console(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        if cell.fg == Color::Green {
+            cell.fg = Color::LightGreen;
+        } else if cell.fg == Color::Black && cell.bg == Color::Green {
+            cell.fg = Color::White;
+        }
+    }
 }
 
 fn render_top_bar(frame: &mut Frame<'_>, app: &App, area: Rect, geom: &mut LayoutGeometry) {
@@ -326,16 +376,25 @@ fn render_left_titles_panel(
 }
 
 /// Styled preview lines for the first `max_lines` lines of `markdown`, borrowing its text.
+/// The lines of the indexes in `added_lines`, ascending, are added lines of a diff.
 ///
 /// Each source line takes at least one screen row, so with `max_lines` = scroll + visible rows
 /// no visible line is left out, and a long note costs no more per redraw than a short one.
-fn preview_lines(markdown: &str, max_lines: usize) -> Vec<Line<'_>> {
+fn preview_lines<'a>(
+    markdown: &'a str,
+    added_lines: &[usize],
+    max_lines: usize,
+    added_bg: Color,
+) -> Vec<Line<'a>> {
     markdown
         .lines()
         .take(max_lines)
-        .map(|line| {
+        .enumerate()
+        .map(|(idx, line)| {
             let trimmed = line.trim();
-            let style = if trimmed.starts_with("[Image: ") || trimmed.starts_with("[Attachment: ") {
+            let style = if added_lines.binary_search(&idx).is_ok() {
+                Style::default().fg(Color::White).bg(added_bg)
+            } else if trimmed.starts_with("[Image: ") || trimmed.starts_with("[Attachment: ") {
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD)
@@ -349,6 +408,36 @@ fn preview_lines(markdown: &str, max_lines: usize) -> Vec<Line<'_>> {
             Line::from(vec![Span::styled(" ", style), Span::styled(line, style)])
         })
         .collect()
+}
+
+/// Draws the text preview of `doc`, scrolled down by `scroll` rows.
+fn render_preview(
+    buf: &mut Buffer,
+    area: Rect,
+    doc: &PreparedNoteDocument,
+    scroll: u16,
+    added_bg: Color,
+) {
+    let visible = usize::from(scroll).saturating_add(usize::from(area.height));
+    Paragraph::new(preview_lines(
+        &doc.markdown,
+        doc.added_lines(),
+        visible,
+        added_bg,
+    ))
+    .wrap(Wrap { trim: false })
+    .scroll((scroll, 0))
+    .render(area, buf);
+
+    // The paragraph paints only the cells of the text: paint every row of an added line to its
+    // end, as the diff does. Such a row is the one with at least one cell of that background.
+    for y in area.top()..area.bottom() {
+        if (area.left()..area.right()).any(|x| buf[(x, y)].bg == added_bg) {
+            for x in area.left()..area.right() {
+                buf[(x, y)].set_bg(added_bg);
+            }
+        }
+    }
 }
 
 fn render_right_note_panel(
@@ -388,23 +477,22 @@ fn render_right_note_panel(
         {
             frame.set_cursor_position((cx, cy));
         }
-    } else if let Some(preview_md) = app.selected_preview_text() {
-        let lines: Vec<Line<'_>> = if preview_md.is_empty() {
-            vec![Line::from(Span::styled(
-                " (Empty note - press Enter to edit in Vim)",
-                Style::default().fg(Color::DarkGray),
-            ))]
+    } else if let Some(doc) = app.selected_prepared_doc() {
+        if doc.markdown.is_empty() {
+            frame.render_widget(
+                Paragraph::new(" (Empty note - press Enter to edit in Vim)")
+                    .style(Style::default().fg(Color::DarkGray)),
+                sections[1],
+            );
         } else {
-            let visible =
-                usize::from(app.preview_scroll).saturating_add(usize::from(sections[1].height));
-            preview_lines(preview_md, visible)
-        };
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((app.preview_scroll, 0)),
-            sections[1],
-        );
+            render_preview(
+                frame.buffer_mut(),
+                sections[1],
+                doc,
+                app.preview_scroll,
+                *ADDED_LINE_BG,
+            );
+        }
     } else if app.loading_note_guid.is_some() {
         let sp = SPINNER_FRAMES[app.anim_tick % SPINNER_FRAMES.len()];
         frame.render_widget(
@@ -1470,6 +1558,7 @@ mod tests {
                 }
             })
             .collect();
+        let added: Vec<usize> = (0..5_000).filter(|i| i % 5 == 1).collect();
         let area = Rect::new(0, 0, 60, 20);
         let draw = |lines: Vec<Line<'_>>, scroll: u16| {
             let mut buf = Buffer::empty(area);
@@ -1481,14 +1570,82 @@ mod tests {
         };
         for scroll in [0u16, 1, 37, 400, 2_000] {
             let reachable = usize::from(scroll) + usize::from(area.height);
-            let lines = preview_lines(&markdown, reachable);
+            let lines = preview_lines(&markdown, &added, reachable, Color::Green);
             assert!(lines.len() <= reachable);
             assert_eq!(
                 draw(lines, scroll),
-                draw(preview_lines(&markdown, usize::MAX), scroll),
+                draw(
+                    preview_lines(&markdown, &added, usize::MAX, Color::Green),
+                    scroll
+                ),
                 "scroll {scroll}"
             );
         }
+    }
+
+    #[test]
+    fn preview_paints_every_row_of_an_added_diff_line_dark_green() {
+        use ratatui::buffer::Buffer;
+        let diff_line = |marker: &str, text: &str| {
+            format!(
+                "<div style=\"background:#d6f5d6;\"><span style=\"width:1.4em;\">{marker}</span>\
+                 <span>{text}</span></div>"
+            )
+        };
+        let enml = format!(
+            "<en-note><div>+1 typed by hand</div><div style=\"font-family:monospace;\">{}{}{}</div>\
+             </en-note>",
+            diff_line(" ", "context"),
+            diff_line("+", "added line, long enough to wrap to a second row"),
+            diff_line("+", "&lt;/gallery&gt;"),
+        );
+        let doc = PreparedNoteDocument::from_enml(&enml, &[]);
+        let area = Rect::new(0, 0, 30, 6);
+        let [r, g, b] = ADDED_LINE_GREEN;
+        let bg = Color::Rgb(r, g, b);
+        let mut buf = Buffer::empty(area);
+        render_preview(&mut buf, area, &doc, 0, bg);
+
+        let row = |y: u16| -> (String, Vec<Color>) {
+            (0..area.width)
+                .map(|x| (buf[(x, y)].symbol().to_owned(), buf[(x, y)].bg))
+                .unzip()
+        };
+        for y in 0..area.height {
+            let (text, bgs) = row(y);
+            let added = (2..=4).contains(&y);
+            assert!(
+                bgs.iter().all(|&c| (c == bg) == added),
+                "row {y} {text:?}: {bgs:?}"
+            );
+        }
+        assert_eq!(row(0).0.trim_end(), " +1 typed by hand");
+        assert_eq!(row(1).0.trim_end(), "  context");
+        assert!(row(2).0.starts_with(" +added line"));
+        assert_eq!(row(4).0.trim_end(), " +</gallery>");
+    }
+
+    #[test]
+    fn linux_console_gets_the_dark_green_and_keeps_green_text_readable() {
+        use ratatui::buffer::Buffer;
+        assert_eq!(*LINUX_CONSOLE_SET_GREEN, "\x1b]P2004800");
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+        buf[(0, 0)].set_fg(Color::Green);
+        buf[(1, 0)].set_fg(Color::Black).set_bg(Color::Green);
+        buf[(2, 0)].set_fg(Color::White).set_bg(Color::Green);
+        buf[(3, 0)].set_fg(Color::Black).set_bg(Color::Yellow);
+        fit_greens_to_linux_console(&mut buf);
+        let colors: Vec<(Color, Color)> = buf.content.iter().map(|c| (c.fg, c.bg)).collect();
+        assert_eq!(
+            colors,
+            [
+                (Color::LightGreen, Color::Reset),
+                (Color::White, Color::Green),
+                (Color::White, Color::Green),
+                (Color::Black, Color::Yellow),
+            ]
+        );
     }
 
     #[test]

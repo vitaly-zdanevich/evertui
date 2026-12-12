@@ -603,8 +603,13 @@ impl App {
 
     #[must_use]
     pub fn selected_preview_text(&self) -> Option<&str> {
+        self.selected_prepared_doc().map(|d| d.markdown.as_str())
+    }
+
+    #[must_use]
+    pub fn selected_prepared_doc(&self) -> Option<&PreparedNoteDocument> {
         let guid = &self.selected_summary()?.guid;
-        self.prepared_docs.get(guid).map(|d| d.markdown.as_str())
+        self.prepared_docs.get(guid)
     }
 
     #[must_use]

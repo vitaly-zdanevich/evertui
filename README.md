@@ -16,8 +16,9 @@ Uses pure ASCII chrome and 16-color ANSI styles so it works cleanly in Linux vir
 - **Preferences (`p` / `F7` / `Alt+p`)**:
   - `[ ] Vim preview` (unchecked by default for instant browsing; check to preview every selected note directly in embedded `vim`, saved in `~/.config/evertui/preferences.conf`).
 - **Note content strictly in RAM (performance & security)**: Note previews, embedded `vim` buffers, and `:w` save notifications live exclusively in memory (using anonymous Linux kernel `memfd_create` descriptors with swap, backup, undo, and `viminfo` disabled, plus `TMPDIR` pointed at RAM `tmpfs`), so note text never touches `/tmp` or disk.
+- **Diffs in the text preview**: the added lines of Wikipedia diffs from [wikipedia_diffs_to_evernote](https://github.com/vitaly-zdanevich/wikipedia_diffs_to_evernote) (a `+` alone in its own `<span>`, before the span of the line) get a dark green background, #004800, across the whole row. The Linux console too: its 16 colors have no such green, so evertui sets its green to it on start, draws green text light green, and gives the console its colors back on exit. A `+` typed at the start of a line stays plain.
 - **Placeholders for media & attachments**: Images render as `[Image: filename.ext]` and files as `[Attachment: filename.ext]`, round-tripping safely back to `<en-media>` on `:w`.
-- **TTY-friendly borderless pure ASCII UI**: Zero borders for maximum screen space and minimal visual noise, with ASCII spinners (`| / - \`), progress bar (`[==  ]`), and standard 16 ANSI colors (no emojis or wide Unicode symbols).
+- **TTY-friendly borderless pure ASCII UI**: Zero borders for maximum screen space and minimal visual noise, with ASCII spinners (`| / - \`), progress bar (`[==  ]`), and standard 16 ANSI colors (no emojis or wide Unicode symbols); only the dark green of added diff lines is 24-bit, and green of the redefined palette in the Linux console.
 - **Flexible search (`/`, `F3`, `Alt+s`)**:
   - `tag:something`, `notebook:something`
   - Aliases: `t:something`, `n:something`, `t something`, `n something`, `-t:something`, and quoted values (`t:"two words"`, `n "My Notebook"`).

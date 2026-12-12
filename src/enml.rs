@@ -4,6 +4,13 @@ use std::collections::HashMap;
 const EXPLICIT_BLANK_MARKER: &str = "\0";
 const MEDIA_SENTINEL_PREFIX: &str = "\x1eEVERTUI_MEDIA_";
 const MEDIA_SENTINEL_SUFFIX: &str = "\x1f";
+/// Marks the start of an added line of a diff until the Markdown is built. XML does not allow
+/// this character, so no note has it.
+const ADDED_LINE_MARKER: char = '\x02';
+/// How a diff note marks an added line, like those of
+/// https://github.com/vitaly-zdanevich/wikipedia_diffs_to_evernote: a `+` alone in the span
+/// before the span of the line's text.
+const ADDED_LINE_ENML: &str = ">+</span><span>";
 
 /// Maps human-readable placeholders (e.g. `[Image: photo.png]`, `[Attachment: doc.pdf]`)
 /// back to their exact `<en-media .../>` elements when saving edits from Vim.
@@ -11,6 +18,8 @@ const MEDIA_SENTINEL_SUFFIX: &str = "\x1f";
 pub struct PreparedNoteDocument {
     pub markdown: String,
     placeholders: Vec<(String, String)>,
+    /// Indexes of the Markdown lines that are added lines of a diff, ascending.
+    added_lines: Vec<usize>,
 }
 
 impl PreparedNoteDocument {
@@ -20,6 +29,10 @@ impl PreparedNoteDocument {
         let mut placeholders: Vec<(String, String)> = Vec::new();
         let mut used_labels: HashMap<String, String> = HashMap::new();
 
+        body = body.replace(
+            ADDED_LINE_ENML,
+            &format!(">{ADDED_LINE_MARKER}+</span><span>"),
+        );
         body = replace_en_media(&body, resources, &mut placeholders, &mut used_labels);
         body = replace_code_blocks(&body);
         body = replace_inline_code(&body);
@@ -48,10 +61,24 @@ impl PreparedNoteDocument {
             markdown = markdown.replace(&sentinel, label);
         }
 
+        let added_lines = markdown
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, line)| line.starts_with(ADDED_LINE_MARKER).then_some(idx))
+            .collect();
+        markdown.retain(|c| c != ADDED_LINE_MARKER);
+
         Self {
             markdown,
             placeholders,
+            added_lines,
         }
+    }
+
+    /// Indexes of the Markdown lines that are added lines of a diff, ascending.
+    #[must_use]
+    pub fn added_lines(&self) -> &[usize] {
+        &self.added_lines
     }
 
     #[must_use]
@@ -978,6 +1005,23 @@ mod tests {
         let enml = "<en-note><en-media type=\"image/jpeg\" hash=\"abcdef1234567890abcdef1234567890\"/></en-note>";
         let doc = PreparedNoteDocument::from_enml(enml, &resources);
         assert_eq!(doc.markdown.trim(), "[Image: image-abcdef12.jpg]");
+    }
+
+    #[test]
+    fn finds_the_added_lines_of_a_diff_by_their_plus_span() {
+        let enml = "<en-note><div>+1 typed by hand</div>\
+            <div><span><b>+</b></span><span>bold plus, not a diff line</span></div>\
+            <div><span> </span><span>context</span></div>\
+            <div><span>+</span><span>== Added ==</span></div>\
+            <div><span>+</span><span>&lt;gallery&gt;</span></div>\
+            </en-note>";
+        let doc = PreparedNoteDocument::from_enml(enml, &[]);
+        assert_eq!(
+            doc.markdown,
+            "+1 typed by hand\n**+**bold plus, not a diff line\n context\n+== Added ==\n+<gallery>\n"
+        );
+        assert_eq!(doc.added_lines(), [3, 4]);
+        assert!(!doc.to_enml(&doc.markdown).contains(ADDED_LINE_MARKER));
     }
 
     #[test]

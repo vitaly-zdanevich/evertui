@@ -1,5 +1,6 @@
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -173,6 +174,9 @@ fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    if *ui::LINUX_CONSOLE {
+        execute!(stdout, Print(ui::LINUX_CONSOLE_SET_GREEN.as_str()))?;
+    }
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend)
 }
@@ -184,6 +188,12 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Re
         LeaveAlternateScreen,
         DisableMouseCapture
     )?;
+    if *ui::LINUX_CONSOLE {
+        execute!(
+            terminal.backend_mut(),
+            Print(ui::LINUX_CONSOLE_RESET_PALETTE)
+        )?;
+    }
     terminal.show_cursor()
 }
 
@@ -192,6 +202,9 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        if *ui::LINUX_CONSOLE {
+            let _ = execute!(io::stdout(), Print(ui::LINUX_CONSOLE_RESET_PALETTE));
+        }
         orig(info);
     }));
 }
