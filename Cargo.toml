@@ -1,12 +1,11 @@
 [package]
 name = "evertui"
-version = "0.11.1"
+version = "0.11.2"
 edition = "2024"
 rust-version = "1.88"
 description = "Two-panel Evernote TUI with embedded real Vim, tag/notebook search, and metadata management"
 license = "GPL-3.0-only"
 repository = "https://github.com/vitaly-zdanevich/evertui"
-homepage = "https://github.com/vitaly-zdanevich/evertui"
 readme = "README.md"
 keywords = ["evernote", "tui", "notes", "vim", "terminal"]
 categories = ["command-line-utilities", "text-editors"]
