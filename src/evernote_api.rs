@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use thrift::protocol::{TBinaryInputProtocol, TBinaryOutputProtocol};
-use thrift::transport::{TBufferedReadTransport, TBufferedWriteTransport};
+use thrift::transport::TBufferedReadTransport;
 
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -116,15 +116,10 @@ pub struct EdamEvernoteService {
     cached_tags_by_guid: HashMap<TagGuid, String>,
 }
 
-type UserStore = UserStoreSyncClient<
-    TBinaryInputProtocol<TBufferedReadTransport<HttpReadHalf>>,
-    TBinaryOutputProtocol<TBufferedWriteTransport<HttpWriteHalf>>,
->;
-
-type NoteStore = NoteStoreSyncClient<
-    TBinaryInputProtocol<TBufferedReadTransport<HttpReadHalf>>,
-    TBinaryOutputProtocol<TBufferedWriteTransport<HttpWriteHalf>>,
->;
+type InputProtocol = TBinaryInputProtocol<TBufferedReadTransport<HttpReadHalf>>;
+type OutputProtocol = TBinaryOutputProtocol<HttpWriteHalf>;
+type UserStore = UserStoreSyncClient<InputProtocol, OutputProtocol>;
+type NoteStore = NoteStoreSyncClient<InputProtocol, OutputProtocol>;
 
 impl EdamEvernoteService {
     #[must_use]
@@ -144,11 +139,8 @@ impl EdamEvernoteService {
     }
 
     fn user_store(&self) -> UserStore {
-        let (r, w) = http_halves(&self.auth.user_store_url, self.agent.clone());
-        UserStoreSyncClient::new(
-            TBinaryInputProtocol::new(TBufferedReadTransport::new(r), true),
-            TBinaryOutputProtocol::new(TBufferedWriteTransport::new(w), true),
-        )
+        let (input, output) = thrift_protocols(&self.auth.user_store_url, self.agent.clone());
+        UserStoreSyncClient::new(input, output)
     }
 
     /// One NoteStore call. A transport failure drops the cached shard URL, asks
@@ -183,11 +175,8 @@ impl EdamEvernoteService {
             self.resolve_note_store_url()?
         };
 
-        let (r, w) = http_halves(&url, self.agent.clone());
-        Ok(NoteStoreSyncClient::new(
-            TBinaryInputProtocol::new(TBufferedReadTransport::new(r), true),
-            TBinaryOutputProtocol::new(TBufferedWriteTransport::new(w), true),
-        ))
+        let (input, output) = thrift_protocols(&url, self.agent.clone());
+        Ok(NoteStoreSyncClient::new(input, output))
     }
 
     fn resolve_note_store_url(&mut self) -> Result<String, ApiError> {
@@ -664,6 +653,17 @@ struct HttpWriteHalf {
     state: Arc<Mutex<HttpThriftState>>,
 }
 
+/// The output protocol writes straight into `HttpWriteHalf`, which keeps the whole message and POSTs it on the flush
+/// that ends the message. With a `TBufferedWriteTransport` in between, every fill of its 4096-byte buffer would flush
+/// too, and a message over 4 KiB, like a long note, would reach Evernote as several POSTs, each a broken request.
+fn thrift_protocols(url: &str, agent: ureq::Agent) -> (InputProtocol, OutputProtocol) {
+    let (read, write) = http_halves(url, agent);
+    (
+        TBinaryInputProtocol::new(TBufferedReadTransport::new(read), true),
+        TBinaryOutputProtocol::new(write, true),
+    )
+}
+
 fn http_halves(url: &str, agent: ureq::Agent) -> (HttpReadHalf, HttpWriteHalf) {
     let state = Arc::new(Mutex::new(HttpThriftState {
         url: url.to_owned(),
@@ -898,12 +898,19 @@ mod tests {
     use super::{
         ApiError, EDAMErrorCode, EDAMSystemException, EDAMUserException, map_thrift_error,
     };
+    use super::{edam_types, thrift_protocols};
     use super::{
         normalize_source_url, parse_note_store_cache, read_note_store_cache,
         should_refresh_note_store, token_fingerprint, write_note_store_cache,
     };
     use crate::auth::AuthConfig;
+    use evernote::note_store::{NoteStoreSyncClient, TNoteStoreSyncClient};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::Duration;
+    use thrift::protocol::{TBinaryInputProtocol, TInputProtocol};
     use thrift::{
         ApplicationError, ApplicationErrorKind, ProtocolError, ProtocolErrorKind, TransportError,
         TransportErrorKind,
@@ -1002,5 +1009,68 @@ note_store=not a url
         assert!(!should_refresh_note_store(&thrift::Error::Application(
             ApplicationError::new(ApplicationErrorKind::Unknown, "RATE_LIMIT_REACHED")
         )));
+    }
+
+    /// Reads one HTTP request and returns its body.
+    fn read_http_body(stream: &TcpStream) -> Vec<u8> {
+        let mut reader = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        body
+    }
+
+    #[test]
+    fn a_note_over_4_kib_goes_to_evernote_in_one_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/shard/s1/notestore",
+            listener.local_addr().unwrap()
+        );
+        let (posts_tx, posts) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = posts_tx.send(read_http_body(&stream));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let (input, output) = thrift_protocols(&url, ureq::Agent::new_with_defaults());
+        let mut note_store = NoteStoreSyncClient::new(input, output);
+        let note = edam_types::Note {
+            title: Some("Long note".to_owned()),
+            content: Some("x".repeat(10_000)),
+            ..Default::default()
+        };
+
+        // The empty reply does not parse: only the request matters here.
+        let _ = note_store.create_note("token".to_owned(), note);
+
+        // Each POST waits for its reply, so all of them are in the channel once the call returns.
+        let posts: Vec<Vec<u8>> = posts.try_iter().collect();
+        assert_eq!(
+            posts.len(),
+            1,
+            "createNote went out as {} POSTs",
+            posts.len()
+        );
+        assert!(posts[0].len() > 10_000);
+        let mut call = TBinaryInputProtocol::new(posts[0].as_slice(), true);
+        assert_eq!(call.read_message_begin().unwrap().name, "createNote");
     }
 }
